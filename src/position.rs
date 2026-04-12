@@ -178,13 +178,7 @@ impl Position {
     }
 
     pub fn eval(&self, cache: &mut EvalTable) -> i32 {
-        let wksq = self.ksq(Side::WHITE);
-        let bksq = self.ksq(Side::BLACK);
-
-        let wbucket = Network::get_bucket::<0>(wksq);
-        let bbucket = Network::get_bucket::<1>(bksq);
-
-        let entry = &mut cache.table[wbucket][bbucket];
+        let entry = &mut cache.table[0][0];
 
         let mut addf = [[0; 32]; 2];
         let mut subf = [[0; 32]; 2];
@@ -223,11 +217,9 @@ impl Position {
         let mut adds = 0;
         let mut subs = 0;
 
-        let wksq = self.ksq(0);
-        let bksq = self.ksq(1);
-
-        let wflip = if wksq % 8 > 3 { 7 } else { 0 };
-        let bflip = if bksq % 8 > 3 { 7 } else { 0 } ^ 56;
+        // Chess768 encoding: no bucketing, no horizontal mirroring
+        // WHITE perspective: [0, 384][color] + 64*pc + sq
+        // BLACK perspective: [384, 0][color] + 64*pc + (sq ^ 56)
 
         for side in [Side::WHITE, Side::BLACK] {
             let old_boys = bbs[side];
@@ -237,22 +229,22 @@ impl Position {
                 old_bb &= old_boys;
                 let new_bb = self.bb[piece + 2] & new_boys;
 
-                let wbase = Network::get_base_index::<0>(side, piece, wksq) as u16;
-                let bbase = Network::get_base_index::<1>(side, piece, bksq) as u16;
+                let wbase = Network::get_base_index::<0>(side, piece) as u16;
+                let bbase = Network::get_base_index::<1>(side, piece) as u16;
 
                 let mut add_diff = new_bb & !old_bb;
                 bitloop!(|add_diff, sq| {
                     let sq = u16::from(sq);
-                    add_feats[0][adds] = wbase + (sq ^ wflip);
-                    add_feats[1][adds] = bbase + (sq ^ bflip);
+                    add_feats[0][adds] = wbase + sq;
+                    add_feats[1][adds] = bbase + (sq ^ 56);
                     adds += 1;
                 });
 
                 let mut sub_diff = old_bb & !new_bb;
                 bitloop!(|sub_diff, sq| {
                     let sq = u16::from(sq);
-                    sub_feats[0][subs] = wbase + (sq ^ wflip);
-                    sub_feats[1][subs] = bbase + (sq ^ bflip);
+                    sub_feats[0][subs] = wbase + sq;
+                    sub_feats[1][subs] = bbase + (sq ^ 56);
                     subs += 1;
                 });
             }

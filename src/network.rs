@@ -1,60 +1,91 @@
 use crate::util::boxed_and_zeroed;
 
-const HIDDEN: usize = 1024;
+// Feature transformer: 768 -> HIDDEN with CReLU
+const HIDDEN: usize = 128;
 const SCALE: i32 = 400;
 const QA: i32 = 255;
-const QB: i32 = 64;
-const QAB: i32 = QA * QB;
 
+// KAN layer constants
+const KAN1_IN: usize = 2 * HIDDEN;  // 256 (dual perspective concat)
+const KAN1_OUT: usize = 128;
+const KAN2_IN: usize = KAN1_OUT;     // 128
+const NUM_LUT_SAMPLES: usize = 256;
+const Q_KAN: i32 = 127;
+
+/// KAN-NNUE network with LUT-based activation layers.
+///
+/// Architecture: 768 -> affine(128) -> CReLU -> KAN(256->128) -> clip -> KAN(128->1)
+///
+/// Binary layout matches Bullet's SavedFormat output (little-endian, column-major weights):
+/// - feature_weights: 768 columns of 128 i16s (column-major)
+/// - feature_bias: 128 i16s
+/// - kan1_lut: [128][256][256] i16s (row-major)
+/// - kan2_lut: [128][256] i16s (out_features=1, flattened)
 #[repr(C)]
 pub struct Network {
-    feature_weights: [Accumulator; 768 * NUM_BUCKETS],
+    feature_weights: [Accumulator; 768],
     feature_bias: Accumulator,
-    output_weights: [Accumulator; 2],
-    output_bias: i16,
+    kan1_lut: [[[i16; NUM_LUT_SAMPLES]; KAN1_IN]; KAN1_OUT],
+    kan2_lut: [[i16; NUM_LUT_SAMPLES]; KAN2_IN],
 }
 
 static NNUE: Network =
     unsafe { std::mem::transmute(*include_bytes!(concat!("../resources/net.bin"))) };
 
-const NUM_BUCKETS: usize = 4;
-
-#[rustfmt::skip]
-static BUCKETS: [usize; 64] = [
-    0, 0, 1, 1, 5, 5, 4, 4,
-    2, 2, 2, 2, 6, 6, 6, 6,
-    3, 3, 3, 3, 7, 7, 7, 7,
-    3, 3, 3, 3, 7, 7, 7, 7,
-    3, 3, 3, 3, 7, 7, 7, 7,
-    3, 3, 3, 3, 7, 7, 7, 7,
-    3, 3, 3, 3, 7, 7, 7, 7,
-    3, 3, 3, 3, 7, 7, 7, 7,
-];
 
 impl Network {
+    /// Evaluate the KAN-NNUE network from accumulated hidden layer.
+    ///
+    /// boys = STM accumulator, opps = NTM accumulator (both i16[HIDDEN] with QA quantization)
     pub fn out(boys: &Accumulator, opps: &Accumulator) -> i32 {
-        let weights = &NNUE.output_weights;
-        let sum = flatten(boys, &weights[0]) + flatten(opps, &weights[1]);
-        (sum / QA + i32::from(NNUE.output_bias)) * SCALE / QAB
-    }
+        // CReLU: clamp accumulator values to [0, QA] → use as LUT index directly
+        // This works because QA=255 gives exactly 256 possible indices (0..=255)
 
-    pub fn get_bucket<const SIDE: usize>(mut ksq: usize) -> usize {
-        if SIDE == 1 {
-            ksq ^= 56;
+        // KAN Layer 1: 256 inputs (128 STM + 128 NTM) → 128 outputs
+        let mut kan1_out = [0i32; KAN1_OUT];
+
+        for j in 0..KAN1_OUT {
+            let mut sum = 0i32;
+
+            // STM accumulator (first 128 inputs of KAN1)
+            for i in 0..HIDDEN {
+                let idx = boys.vals[i].clamp(0, QA as i16) as usize;
+                sum += i32::from(NNUE.kan1_lut[j][i][idx]);
+            }
+
+            // NTM accumulator (next 128 inputs of KAN1)
+            for i in 0..HIDDEN {
+                let idx = opps.vals[i].clamp(0, QA as i16) as usize;
+                sum += i32::from(NNUE.kan1_lut[j][HIDDEN + i][idx]);
+            }
+
+            kan1_out[j] = sum;
         }
 
-        BUCKETS[ksq]
-    }
-
-    pub fn get_base_index<const SIDE: usize>(side: usize, pc: usize, mut ksq: usize) -> usize {
-        if ksq % 8 > 3 {
-            ksq ^= 7;
+        // KAN Layer 2: 128 inputs → 1 output
+        // Map KAN1 output to LUT index: dequantize, clip to [-1, 1], map to [0, 255]
+        let mut output = 0i32;
+        for i in 0..KAN2_IN {
+            let float_val = kan1_out[i] as f32 / Q_KAN as f32;
+            let clamped = float_val.clamp(-1.0, 1.0);
+            let idx = ((clamped + 1.0) * (NUM_LUT_SAMPLES - 1) as f32 * 0.5) as usize;
+            let idx = idx.min(NUM_LUT_SAMPLES - 1);
+            output += i32::from(NNUE.kan2_lut[i][idx]);
         }
 
+        // Dequantize: output has Q_KAN quantization, convert to centipawns
+        output * SCALE / Q_KAN
+    }
+
+    /// Feature base index for Chess768 encoding (no bucketing, no horizontal mirroring).
+    ///
+    /// STM: [0, 384][piece_color] + 64 * piece_type + square
+    /// NTM: [384, 0][piece_color] + 64 * piece_type + (square ^ 56)
+    pub fn get_base_index<const SIDE: usize>(side: usize, pc: usize) -> usize {
         if SIDE == 0 {
-            768 * Self::get_bucket::<0>(ksq) + [0, 384][side] + 64 * pc
+            [0, 384][side] + 64 * pc
         } else {
-            768 * Self::get_bucket::<1>(ksq) + [384, 0][side] + 64 * pc
+            [384, 0][side] + 64 * pc
         }
     }
 }
@@ -62,7 +93,7 @@ impl Network {
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub struct Accumulator {
-    vals: [i16; HIDDEN],
+    pub vals: [i16; HIDDEN],
 }
 
 impl Accumulator {
@@ -115,12 +146,12 @@ pub struct EvalEntry {
 }
 
 pub struct EvalTable {
-    pub table: Box<[[EvalEntry; 2 * NUM_BUCKETS]; 2 * NUM_BUCKETS]>,
+    pub table: Box<[[EvalEntry; 1]; 1]>,
 }
 
 impl Default for EvalTable {
     fn default() -> Self {
-        let mut table: Box<[[EvalEntry; 2 * NUM_BUCKETS]; 2 * NUM_BUCKETS]> = unsafe { boxed_and_zeroed() };
+        let mut table: Box<[[EvalEntry; 1]; 1]> = unsafe { boxed_and_zeroed() };
 
         for row in table.iter_mut() {
             for entry in row.iter_mut() {
@@ -130,81 +161,5 @@ impl Default for EvalTable {
         }
 
         Self { table }
-    }
-}
-
-fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
-    #[cfg(not(target_feature = "avx2"))]
-    {
-        fallback::flatten(acc, weights)
-    }
-    #[cfg(target_feature = "avx2")]
-    unsafe {
-        avx2::flatten(acc, weights)
-    }
-}
-
-#[cfg(not(target_feature = "avx2"))]
-mod fallback {
-    use super::{Accumulator, QA};
-
-    #[inline]
-    pub fn screlu(x: i16) -> i32 {
-        i32::from(x.clamp(0, QA as i16)).pow(2)
-    }
-
-    #[inline]
-    pub fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
-        let mut sum = 0;
-
-        for (&x, &w) in acc.vals.iter().zip(&weights.vals) {
-            sum += screlu(x) * i32::from(w);
-        }
-
-        sum
-    }
-}
-
-#[cfg(target_feature = "avx2")]
-mod avx2 {
-    use super::{Accumulator, HIDDEN, QA};
-    use std::arch::x86_64::*;
-
-    pub unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
-        use std::arch::x86_64::*;
-
-        const CHUNK: usize = 16;
-
-        let mut sum = _mm256_setzero_si256();
-        let min = _mm256_setzero_si256();
-        let max = _mm256_set1_epi16(QA as i16);
-
-        for i in 0..HIDDEN / CHUNK {
-            let mut v = load_i16s(acc, i * CHUNK);
-            v = _mm256_min_epi16(_mm256_max_epi16(v, min), max);
-            let w = load_i16s(weights, i * CHUNK);
-            let product = _mm256_madd_epi16(v, _mm256_mullo_epi16(v, w));
-            sum = _mm256_add_epi32(sum, product);
-        }
-
-        horizontal_sum_i32(sum)
-    }
-
-    #[inline]
-    unsafe fn load_i16s(acc: &Accumulator, start_idx: usize) -> __m256i {
-        _mm256_load_si256(acc.vals.as_ptr().add(start_idx).cast())
-    }
-
-    #[inline]
-    unsafe fn horizontal_sum_i32(sum: __m256i) -> i32 {
-        let upper_128 = _mm256_extracti128_si256::<1>(sum);
-        let lower_128 = _mm256_castsi256_si128(sum);
-        let sum_128 = _mm_add_epi32(upper_128, lower_128);
-        let upper_64 = _mm_unpackhi_epi64(sum_128, sum_128);
-        let sum_64 = _mm_add_epi32(upper_64, sum_128);
-        let upper_32 = _mm_shuffle_epi32::<0b00_00_00_01>(sum_64);
-        let sum_32 = _mm_add_epi32(upper_32, sum_64);
-
-        _mm_cvtsi128_si32(sum_32)
     }
 }
