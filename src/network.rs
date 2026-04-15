@@ -9,78 +9,94 @@ const QA: i32 = 255;
 const KAN1_IN: usize = 2 * HIDDEN;  // 256 (dual perspective concat)
 const KAN1_OUT: usize = 128;
 const KAN2_IN: usize = KAN1_OUT;     // 128
-const NUM_LUT_SAMPLES: usize = 256;
+const NUM_LUT_SAMPLES: usize = 64;
 const Q_KAN: i32 = 127;
 
 /// KAN-NNUE network with LUT-based activation layers.
 ///
 /// Architecture: 768 -> affine(128) -> CReLU -> KAN(256->128) -> clip -> KAN(128->1)
 ///
-/// Binary layout matches Bullet's SavedFormat output (little-endian, column-major weights):
+/// Binary layout (cache-friendly, little-endian):
 /// - feature_weights: 768 columns of 128 i16s (column-major)
 /// - feature_bias: 128 i16s
-/// - kan1_lut: [128][256][256] i16s (row-major)
-/// - kan2_lut: [128][256] i16s (out_features=1, flattened)
+/// - kan1_lut: [256][64][128] i8s — layout [input][sample][output]
+/// - kan2_lut: [128][64] i8s — layout [input][sample] (out_features=1)
 #[repr(C)]
 pub struct Network {
     feature_weights: [Accumulator; 768],
     feature_bias: Accumulator,
-    kan1_lut: [[[i16; NUM_LUT_SAMPLES]; KAN1_IN]; KAN1_OUT],
-    kan2_lut: [[i16; NUM_LUT_SAMPLES]; KAN2_IN],
+    kan1_lut: [[[i8; KAN1_OUT]; NUM_LUT_SAMPLES]; KAN1_IN],
+    kan2_lut: [[i8; NUM_LUT_SAMPLES]; KAN2_IN],
 }
 
 static NNUE: Network =
     unsafe { std::mem::transmute(*include_bytes!(concat!("../resources/net.bin"))) };
 
-
 impl Network {
-    /// Evaluate the KAN-NNUE network from accumulated hidden layer.
-    ///
-    /// boys = STM accumulator, opps = NTM accumulator (both i16[HIDDEN] with QA quantization)
+    /// Evaluate the KAN-NNUE network with linear interpolation.
     pub fn out(boys: &Accumulator, opps: &Accumulator) -> i32 {
-        // CReLU: clamp accumulator values to [0, QA] → use as LUT index directly
-        // This works because QA=255 gives exactly 256 possible indices (0..=255)
-
-        // KAN Layer 1: 256 inputs (128 STM + 128 NTM) → 128 outputs
+        // KAN Layer 1: 256 inputs → 128 outputs
+        // Input-major loop with linear interpolation for cache-friendly access.
+        // Each inner iteration reads a contiguous 128-byte block from the LUT.
+        //
+        // Accumulator uses fixed-point with 8 extra fractional bits from lerp.
         let mut kan1_out = [0i32; KAN1_OUT];
 
-        for j in 0..KAN1_OUT {
-            let mut sum = 0i32;
+        // Process STM accumulator (inputs 0..128)
+        for i in 0..HIDDEN {
+            let x = i32::from(boys.vals[i]).clamp(0, QA) as u32;
+            Self::kan1_accumulate(i, x, &mut kan1_out);
+        }
 
-            // STM accumulator (first 128 inputs of KAN1)
-            for i in 0..HIDDEN {
-                let idx = boys.vals[i].clamp(0, QA as i16) as usize;
-                sum += i32::from(NNUE.kan1_lut[j][i][idx]);
-            }
-
-            // NTM accumulator (next 128 inputs of KAN1)
-            for i in 0..HIDDEN {
-                let idx = opps.vals[i].clamp(0, QA as i16) as usize;
-                sum += i32::from(NNUE.kan1_lut[j][HIDDEN + i][idx]);
-            }
-
-            kan1_out[j] = sum;
+        // Process NTM accumulator (inputs 128..256)
+        for i in 0..HIDDEN {
+            let x = i32::from(opps.vals[i]).clamp(0, QA) as u32;
+            Self::kan1_accumulate(HIDDEN + i, x, &mut kan1_out);
         }
 
         // KAN Layer 2: 128 inputs → 1 output
-        // Map KAN1 output to LUT index: dequantize, clip to [-1, 1], map to [0, 255]
+        // Dequantize KAN1 output (remove lerp scale factor of 256), clip to [-1, 1],
+        // then interpolate into KAN2 LUT.
         let mut output = 0i32;
         for i in 0..KAN2_IN {
-            let float_val = kan1_out[i] as f32 / Q_KAN as f32;
+            let float_val = kan1_out[i] as f32 / (Q_KAN * 256) as f32;
             let clamped = float_val.clamp(-1.0, 1.0);
-            let idx = ((clamped + 1.0) * (NUM_LUT_SAMPLES - 1) as f32 * 0.5) as usize;
-            let idx = idx.min(NUM_LUT_SAMPLES - 1);
-            output += i32::from(NNUE.kan2_lut[i][idx]);
+            let scaled = (clamped + 1.0) * (NUM_LUT_SAMPLES - 1) as f32 * 0.5;
+            let idx0 = (scaled as usize).min(NUM_LUT_SAMPLES - 2);
+            let frac = scaled - idx0 as f32;
+            let v0 = i32::from(NNUE.kan2_lut[i][idx0]);
+            let v1 = i32::from(NNUE.kan2_lut[i][idx0 + 1]);
+            output += v0 + ((v1 - v0) as f32 * frac) as i32;
         }
 
         // Dequantize: output has Q_KAN quantization, convert to centipawns
         output * SCALE / Q_KAN
     }
 
-    /// Feature base index for Chess768 encoding (no bucketing, no horizontal mirroring).
+    /// Accumulate one input's contribution to all KAN1 outputs using linear interpolation.
     ///
-    /// STM: [0, 384][piece_color] + 64 * piece_type + square
-    /// NTM: [384, 0][piece_color] + 64 * piece_type + (square ^ 56)
+    /// Maps CReLU input x (in [0, QA=255]) to a fractional LUT index in [0, 63],
+    /// then lerps between adjacent rows. Each row `lut[i][k]` is a contiguous
+    /// 128-byte block — optimal for cache and future SIMD.
+    #[inline(always)]
+    fn kan1_accumulate(input_idx: usize, x: u32, out: &mut [i32; KAN1_OUT]) {
+        // Map x from [0, 255] to fixed-point index in [0, 63] with 8 fractional bits.
+        // idx_fp = x * 63 * 256 / 255
+        let idx_fp = x * (NUM_LUT_SAMPLES as u32 - 1) * 256 / QA as u32;
+        let idx0 = ((idx_fp >> 8) as usize).min(NUM_LUT_SAMPLES - 2);
+        let frac = (idx_fp & 0xFF) as i32;        // 0..255
+        let inv_frac = 256 - frac;
+
+        let row0 = &NNUE.kan1_lut[input_idx][idx0];
+        let row1 = &NNUE.kan1_lut[input_idx][idx0 + 1];
+
+        for j in 0..KAN1_OUT {
+            // Fixed-point lerp: result has extra factor of 256
+            out[j] += i32::from(row0[j]) * inv_frac + i32::from(row1[j]) * frac;
+        }
+    }
+
+    /// Feature base index for Chess768 encoding (no bucketing, no horizontal mirroring).
     pub fn get_base_index<const SIDE: usize>(side: usize, pc: usize) -> usize {
         if SIDE == 0 {
             [0, 384][side] + 64 * pc
