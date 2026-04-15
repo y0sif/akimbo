@@ -10,7 +10,7 @@ const KAN1_IN: usize = 2 * HIDDEN;  // 256 (dual perspective concat)
 const KAN1_OUT: usize = 128;
 const KAN2_IN: usize = KAN1_OUT;     // 128
 const NUM_LUT_SAMPLES: usize = 64;
-const Q_KAN: i32 = 127;
+const Q_KAN: i32 = 64;
 
 /// KAN-NNUE network with LUT-based activation layers.
 ///
