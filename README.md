@@ -45,3 +45,20 @@ Run the following command
 make EVALFILE=resources/net.bin
 ```
 and the executable will be located in `target/release`.
+
+## ReLU-KAN binary swap procedure (`kan-relu-lut` branch)
+
+This branch uses the same inference math as `kan-lut`; only the embedded LUT blob differs. The trainer (Bullet's `kan_variant_e.rs`) produces a complete-edge LUT in the same `[in][sample][out]` i8 layout (NUM_LUT_SAMPLES=64, Q_KAN=64), so swapping the binary is sufficient.
+
+1. Copy the trainer output from Google Drive:
+   - Source: `MyDrive/kanue/variant_e_export/kan-variant-e/40/quantised.bin`
+   - Destination: `resources/net.bin` (overwrite)
+2. Verify the file size is ~2.3 MB (the existing `kan-lut` binary is 2,302,208 bytes). If the size differs significantly, the trainer-side LUT layout has drifted -- investigate before committing.
+3. Rebuild and sanity-check:
+   ```
+   cargo build --release
+   ./target/release/akimbo bench
+   ```
+4. Commit the swapped binary as a follow-up to the scaffolding commit on this branch.
+
+Until the swap, the build still embeds the B-spline binary inherited from `kan-lut` and will produce B-spline outputs.

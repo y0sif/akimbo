@@ -16,6 +16,12 @@ const Q_KAN: i32 = 64;
 ///
 /// Architecture: 768 -> affine(128) -> CReLU -> KAN(256->128) -> clip -> KAN(128->1)
 ///
+/// LUT origin: ReLU-KAN variant (arXiv 2406.02075), exported by Bullet's
+/// `kan_variant_e.rs`. Pure-basis: each LUT entry is the *complete* per-edge
+/// activation, with no separate base path / residual matmul applied here.
+/// The inference math below is identical to the B-spline KAN variant: same
+/// `[in][sample][out]` i8 layout, NUM_LUT_SAMPLES=64, Q_KAN=64.
+///
 /// Binary layout (cache-friendly, little-endian):
 /// - feature_weights: 768 columns of 128 i16s (column-major)
 /// - feature_bias: 128 i16s
