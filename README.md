@@ -1,3 +1,21 @@
+## Research fork
+
+This is a research fork of [jw1912/akimbo](https://github.com/jw1912/akimbo) by Jamie Whiting. It hosts the engine-side experiments for the paper *Trainable Activation Functions for Real-Time Chess Engine Evaluation* (preprint forthcoming on arXiv).
+
+Branch map:
+
+| Branch | Contents |
+| ------ | -------- |
+| [`baseline`](https://github.com/y0sif/akimbo/tree/baseline) | Stripped CReLU NNUE baseline (768→128 feature transformer, 256→128→1 post-accumulator; commit `d8d2c17`). The SPRT reference binary. |
+| [`kan-relu-lut`](https://github.com/y0sif/akimbo/tree/kan-relu-lut) | ReLU-KAN int8 lookup-table evaluation (commit `9dee989`). Beats the baseline by +169–226 Elo across two opening books and two time controls, ~2556 absolute Elo vs calibrated Stockfish 18. |
+| [`kan-lut`](https://github.com/y0sif/akimbo/tree/kan-lut) | B-spline LUT development branch (not SPRT-validated). |
+
+Companion repos: [y0sif/kanue](https://github.com/y0sif/kanue) (offline prototype) and [y0sif/bullet](https://github.com/y0sif/bullet) (trainer fork with the KAN operations and int8 LUT export).
+
+The original upstream README follows below.
+
+---
+
 <div align="center">
 
 # akimbo
