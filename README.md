@@ -1,3 +1,23 @@
+## Reproducing the paper's SPRTs
+
+This branch is the ReLU-KAN int8 lookup-table evaluation engine from the paper *Trainable Activation Functions for Real-Time Chess Engine Evaluation* (paper commit `9dee989`; +169–226 Elo vs the [`baseline`](https://github.com/y0sif/akimbo/tree/baseline) branch).
+
+Build with cargo — the network/LUT binary is embedded at compile time:
+
+```
+cargo build --release
+```
+
+Build the `baseline` branch the same way. In the paper's matches both engines run single-threaded with `Hash=16`. Matches are run with [fastchess](https://github.com/Disservin/fastchess) (built at commit `6e113ae`), using SPRT bounds [0, 10] and alpha = beta = 0.05, e.g.:
+
+```
+fastchess -engine cmd=./akimbo-relu name=kan-relu-lut -engine cmd=./akimbo-baseline name=baseline \
+    -openings file=chess.epd format=epd order=random -each tc=10+0.1 option.Hash=16 option.Threads=1 \
+    -rounds 500 -games 2 -repeat -sprt elo0=0 elo1=10 alpha=0.05 beta=0.05 -concurrency 4
+```
+
+---
+
 <div align="center">
 
 # akimbo
